@@ -19,6 +19,7 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.database import SessionLocal, engine
 from app.models import Attendance, AttendanceSession, AttendanceEmailLog, Student, Subject
@@ -66,26 +67,71 @@ def _get_parent_email(student_id: int, student_columns: set[str]) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _get_existing_log(
+    db,
+    student_id: int,
+    email_type: str,
+    run_date: date,
+    email_address: str,
+) -> AttendanceEmailLog | None:
+    return db.scalar(
+        select(AttendanceEmailLog)
+        .where(
+            AttendanceEmailLog.student_id == student_id,
+            AttendanceEmailLog.email_type == email_type,
+            AttendanceEmailLog.reference_date == run_date,
+            AttendanceEmailLog.email_address == email_address,
+        )
+        .order_by(AttendanceEmailLog.id.desc())
+        .limit(1)
+    )
+
+
 def _already_sent(db, student_id: int, email_type: str, run_date: date, email_address: str) -> bool:
-    return db.scalar(select(AttendanceEmailLog.id).where(
-        AttendanceEmailLog.student_id == student_id,
-        AttendanceEmailLog.email_type == email_type,
-        AttendanceEmailLog.reference_date == run_date,
-        AttendanceEmailLog.email_address == email_address,
-        AttendanceEmailLog.status == "SENT",
-    ).limit(1)) is not None
+    existing = _get_existing_log(db, student_id, email_type, run_date, email_address)
+    return existing is not None and existing.status == "SENT"
 
 
 def _send_one(db, student: Student, recipient: str, email_type: str, run_date: date, rows: list[dict], is_parent: bool) -> bool:
-    if _already_sent(db, student.id, email_type, run_date, recipient):
+    log = _get_existing_log(db, student.id, email_type, run_date, recipient)
+    if log is not None and log.status == "SENT":
         logger.info("Already sent; skipping student_id=%s type=%s recipient=%s", student.id, email_type, recipient)
         return False
-    log = AttendanceEmailLog(
-        student_id=student.id, attendance_id=None, email_type=email_type,
-        reference_date=run_date, email_address=recipient, status="PENDING",
-    )
-    db.add(log)
-    db.commit()
+
+    try:
+        if log is not None:
+            log.status = "PENDING"
+            log.sent_at = None
+            log.error_message = None
+        else:
+            log = AttendanceEmailLog(
+                student_id=student.id,
+                attendance_id=None,
+                email_type=email_type,
+                reference_date=run_date,
+                email_address=recipient,
+                status="PENDING",
+            )
+            db.add(log)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        log = _get_existing_log(db, student.id, email_type, run_date, recipient)
+        if log is not None and log.status == "SENT":
+            logger.info("Already sent concurrently; skipping student_id=%s type=%s recipient=%s", student.id, email_type, recipient)
+            return False
+        if log is None:
+            logger.error("Could not create or load email log for student_id=%s type=%s recipient=%s", student.id, email_type, recipient)
+            return False
+        log.status = "PENDING"
+        log.sent_at = None
+        log.error_message = None
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error("Database error preparing email log: student_id=%s type=%s error=%s", student.id, email_type, exc)
+        return False
+
     try:
         plain, html = _email_html(student.name, run_date, rows, is_parent)
         send_email(
